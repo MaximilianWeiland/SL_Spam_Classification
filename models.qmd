@@ -1,0 +1,1119 @@
+---
+title: "Final Project - Code"
+editor: visual
+author: Maximilian Weiland
+format:
+  html:
+    embed-resources: true
+---
+
+```{r setup, echo = FALSE}
+knitr::opts_chunk$set(error = TRUE)
+```
+
+## Setup
+
+In this setup chunk I load all necessary packages as well as the data itself. The variable names of the dataframe are stored in a separate file. Therefore, I combine these two files and set the name of the target variable "spam" manually. The variable is binary encoded, a $1$ means that the mail is a spam mail while a $0$ indicates that it is no spam. Additionally, I remove the parts of all variable names that just indicate the variables' data type through a regular expression.
+
+```{r, message=FALSE, warning=FALSE}
+# load all required packages
+library(tidyverse)
+library(randomForest)
+library(torch)
+library(luz)
+library(class)
+library(gridExtra)
+library(stargazer)
+library(corrplot)
+
+# load the data
+spam_df <- read.table("spambase.data", sep = ",", header = FALSE)
+
+# load all column names
+column_names <- tail(readLines("spambase.names"), 57)
+
+# remove parts of all column names that only indicate the data type
+column_names <- gsub(":\\s*continuous.", "", column_names)
+
+# assign target class and all other column names to the df
+colnames(spam_df)[ncol(spam_df)] <- "spam"
+colnames(spam_df)[1:(ncol(spam_df)-1)] <- column_names
+```
+
+## Preprocessing
+
+### Data Types
+
+Before performing any preprocessing steps I want to find out of which data types the feature variables and the target variable consist.
+
+```{r}
+# inspect which data types the variables have
+target_var_class <- class(spam_df$spam)
+feature_var_classes <- unique(sapply(spam_df[, -58], class))
+
+cat(paste0("The target variable has the data type: ", target_var_class, "\n",
+           "The feature variables consist of the data types: ",
+           paste(feature_var_classes, collapse = ", ")))
+```
+
+The target variable "spam" is a binary variable and is therefore encoded as an integer. All feature variables are either numeric or integer. Numeric variables contain floating-point numbers, while integer variables represent actual counts. Specifically, the integer variables measure the length of the longest uninterrupted sequence of capital letters and the total number of capital letters, where floating-point values are not possible.
+
+### Renaming and Duplicates
+
+Next, I apply several preprocessing steps to ensure effective analysis. First, I replace special characters (such as the dollar sign) in the names of six variables, as R would otherwise reject them in several analyses. Since the dataframe does not consist of any missing values, I do not remove anything here.
+
+```{r}
+# rename column names so that R can work with them
+spam_df <- spam_df %>%
+  rename(
+    char_freq_semicolon = `char_freq_;`,
+    char_freq_paranthesis = `char_freq_(`,
+    char_freq_bracket = `char_freq_[`,
+    char_freq_exclamation = `char_freq_!`,
+    char_freq_hashtag = `char_freq_#`,
+    char_freq_dollar = `char_freq_$`
+  )
+
+# detect how many missing values are in all columns
+cat(paste0("Number of missing values: ", sum(is.na(spam_df))))
+
+# detect duplicate mails
+duplicates <- spam_df[duplicated(spam_df), ]
+
+# get the distribution of spam versus no-spam mails among duplicates
+duplicates_distribution <- duplicates %>%
+  group_by(spam) %>%
+  summarize(proportion = round(n()/nrow(duplicates), 4))
+
+```
+
+However, there are several duplicate rows. I decide to remove these rows since they contain duplicate information and I don't think the learning algorithms would benefit from this. Before eliminating these rows I inspect the distribution of spam and non-spam mails within these duplicates. The distribution mirrors roughly the actual distribution of the target of the complete dataframe (which I will show later).
+
+```{r results = 'asis', echo=FALSE}
+# visualize the distribution of duplicates in a table
+stargazer(duplicates_distribution, type = "html", 
+          summary = FALSE, 
+          rownames = FALSE,
+          column.labels = c("Spam Class", "Proportion", "Dataset"))
+
+# drop all duplicate mails
+spam_df <- spam_df[!duplicated(spam_df), ]
+```
+
+### Standardization
+
+The variables are measured in different units—some represent the percentage of times a particular word appears in an email, while others measure the length of the longest uninterrupted sequence. Due to these differences and the varying ranges of the variables, I standardize all features except the target variable. Specifically, I subtract the mean and divide by the standard deviation of each variable, ensuring they all have a mean of $0$ and a standard deviation of $1$.
+
+Finally, I split the data into a training set (\$80\\%\$) and a test set (\$20\\%\$) for model evaluation.
+
+```{r}
+# standardize all continuous variables
+spam_df_scaled <- spam_df
+spam_df_scaled[, 1:57] <- scale(spam_df_scaled[, 1:57])
+
+# split the data into training and test set
+train_indices <- sample(1:nrow(spam_df_scaled), size = 0.8*nrow(spam_df_scaled))
+df_train = spam_df_scaled[train_indices,]
+df_test = spam_df_scaled[-train_indices,]
+```
+
+### Handling of Outlier Values
+
+Most of the variables in this dataset have outlier values. Below, I detect outlier values as the ones which lie at least $3$ standard deviations above the mean of the respective variable. However, I decided to include all outlier values and not remove any of them. I think for a spam mail it is quite usual to have word or character counts that are not comparable to the counts of a "normal" mail. If I would remove all observations with outliers, I would remove substantial characteristics of a typical spam mail.
+
+```{r}
+# count the number of outlier values per variable
+outlier_counts <- sapply(spam_df_scaled[,-58], function(x) sum(abs(x) > 3))
+
+# show the number of variables with outlier values
+cat(paste0("There are ", length(outlier_counts),
+           " variables with outlier values in the dataset."))
+```
+
+As expected, all variables except for the target variable contain outlier values.
+
+## Exploratory Data Analysis
+
+After these preprocessing steps, it is essential to take an exploratory look at the data.
+
+As the data consists of 57 feature variables, it is important to do this in a structured way. From the documentation file of the data, it is clear that there are 48 variables that measure the proportion of individual words within an mail, and 6 variables that do the same for certain special characters (such as the dollar sign). There are also three count variables that relate to capital letters. They measure the average length of the longest uninterrupted sequence of capital letters, the length of the longest of these sequences, and the total number of capital letters in a mail.
+
+### Most Frequent Words and Characters
+
+First, I look at the proportions of individual words and special characters. I take the average proportion of these words and characters across all mails and show the top 10 words and the proportions in which the special characters appear in the mails.
+
+```{r}
+
+# get the average word percentages
+mean_word_freq <- colMeans(spam_df[,1:48])
+
+# arrange them in a df
+word_freq_df <- data.frame(
+  word = names(spam_df[1:48]),
+  mean_freq = mean_word_freq)
+
+# remove part of the column names for better visualization
+word_freq_df$word <- gsub("^(word_freq_)", "", word_freq_df$word)
+
+# select only the top 10 words
+top_10_words <- word_freq_df %>%
+  slice_max(order_by = mean_freq, n = 10)
+
+# get the average character percentages
+mean_char_freq <- colMeans(spam_df[,49:54])
+
+# arrange them in a df
+char_freq_df <- data.frame(
+  character <- names(spam_df[49:54]),
+  mean_freq <- mean_char_freq
+)
+
+# remove part of the column names for better visualization
+char_freq_df$character <- gsub("^(char_freq_)", "", char_freq_df$character)
+
+# create plot for the top 10 words and store in an object
+word_plot <- ggplot(top_10_words, aes(x = reorder(word, mean_freq), y = mean_freq)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Average Proportion of Most Used Words", x = "Word",
+       y = "Average Proportion") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+# create plot for the character proportions and store in an object
+char_plot <- ggplot(char_freq_df, aes(x = reorder(character, mean_freq), y = mean_freq)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Average Proportion of Special Characters", x = "Special Character",
+       y = "Average Proportion") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+# show both plots side by side
+grid.arrange(word_plot, char_plot, nrow = 2, ncol = 1)
+```
+
+The plots illustrate that words like "you" and "your" have the highest average proportion of all words that are measured here as variables. The third most frequent word is "hp" which most likely is an abbreviation for "High Priority". However, I can't really be certain about this.
+
+The most frequently appearing special character is the exclamation mark with an average proportion of around $0.28%$ followed by parantheses and the dollar sign.
+
+### Descriptive Statistics for Remaining Variables
+
+For the three variables dealing with the capital letters I show descriptive statistics.
+
+```{r results = 'asis', echo=FALSE}
+# show descriptive statistics for the rest of the variables
+stargazer(spam_df[,55:57], type = "html", title = "Descriptive Statistics",
+          summary.stat = c("mean", "sd", "min", "max"),
+          covariate.labels =
+            c("Average sequence of capital letters",
+              "Longest sequence of capital letters",
+              "Total numbers of capital letters"))
+
+```
+
+On average, uninterrupted sequences of capital letters have a length of around $5$ capital letters. The longest of these sequences has a total length of $10000$ characters. The maximum number of capital letters within any mail is even higher with $15841$ characters. All these variables have rather large standard deviations indicating substantive fluctuations of capital letters usage.
+
+### Correlation Heatmaps
+
+Next, I want to investigate how the variables are correlated to each other. Because of the large number of variables I do not regard a correlation plot with all variables as very insightful. Thus, I first calculate the correlations between only all the special characters and plot them as a heatmap.
+
+```{r}
+
+# get all variables dealing with special characters
+corr_df_chars <- spam_df_scaled[,49:54]
+
+# rename them for plotting purposes
+colnames_char <- gsub("^(char_freq_)", "", colnames(corr_df_chars))
+colnames(corr_df_chars) <- colnames_char
+
+# compute the correlation matrix
+corr_matrix_chars <- cor(corr_df_chars)
+
+# plot the correlation matrix for the character variables as a heatmap
+corrplot(corr_matrix_chars, method = 'color',
+                          order = 'alphabet', tl.col = "black",
+         tl.srt = 45, tl.cex = .8)
+
+```
+
+Quite surprisingly, none of the variables that measure the average usage of special characters are correlated with each other.
+
+In order to also get a sense of which variables are generally correlated with each other, I show below all variables that have at least an absolute correlation value of above $0.5$. This procedure may not capture the whole complexity of the data, but I deem it best for getting some insights into how the variables influence each other without increasing overly increasing complexity.
+
+```{r}
+corr_df_complete <- spam_df_scaled[, 1:57]
+
+colnames(corr_df_complete) <- gsub("^word_freq_", "", colnames(corr_df_complete))
+colnames(corr_df_complete) <- gsub("^char_freq_", "", colnames(corr_df_complete))
+
+
+# correlation matrix for all variables
+corr_matrix_complete <- cor(corr_df_complete)
+
+# get row and column indices for all correlations above 0.5
+high_correlations <- which(abs(corr_matrix_complete) > 0.5, arr.ind = TRUE)
+
+# remove correlations between the same variable
+high_correlations <- high_correlations[high_correlations[, 1] != high_correlations[, 2], ]
+
+# get all the variable names
+high_corr_vars <- unique(c(rownames(corr_matrix_complete)[high_correlations[, 1]],
+                           colnames(corr_matrix_complete)[high_correlations[, 2]]))
+
+# filter the correlation matrix for these variables
+cor_matrix_filtered <- corr_matrix_complete[high_corr_vars, high_corr_vars]
+
+
+colnames_word <- gsub("^(word_freq_)", "", colnames(cor_matrix_filtered))
+colnames(cor_matrix_filtered) <- colnames_word
+
+# plot the correlation matrix as a heatmap
+corrplot(cor_matrix_filtered, method = 'color',
+                          order = 'alphabet', tl.col = "black",
+         tl.srt = 45, tl.cex = .8)
+
+```
+
+As the heatmap shows, there are only $10$ variables that are highly correlated with each other. All these variables belong to the group of features that measure word frequencies. There are some groups of related words for which it makes sense that they are correlated with each other such as different numbers or words related to technology.
+
+### Distribution of Spam versus Non-Spam Mails
+
+Because the analysis' goal is to classify the mails into spam and no-spam mails, it is essential to examine how these two classes are distributed.
+
+```{r}
+# show the distribution of the target class
+spam_props <- spam_df %>%
+  group_by(spam) %>%
+  summarize(proportion = n()/nrow(spam_df))
+
+ggplot(spam_props, aes(x = "", y = proportion, fill = factor(spam))) +
+  geom_bar(stat = "identity", width = 1) +
+  coord_polar("y", start = 0) +
+  scale_fill_manual(values = c("steelblue", "orange"), labels = c("No Spam", "Spam")) +
+  labs(title = "Spam vs. Non-Spam Distribution", fill = "Class") +
+  theme_void() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5)) 
+
+```
+
+It gets clear that there are many more non-spam mails compared to spam mails. This has consequences for the classification and especially for the interpretation of its results.\
+As the data is already divided into a training and a test set, the target variable distribution within these two should also be shown.
+
+```{r}
+# show the distribution of the target class after separating the data
+
+# get the proportions in the training set
+train_proportions = df_train |> 
+  group_by(spam) |> 
+  summarize(proportion = round(n()/nrow(df_train), 4))
+
+# get the proportions in the test set
+test_proportions = df_test |> 
+  group_by(spam) |> 
+  summarize(proportion = round(n()/nrow(df_test), 4))
+
+# create a unified table out of the two
+prop_table = bind_rows(
+  train_proportions %>% mutate(dataset = "Train"),
+  test_proportions %>% mutate(dataset = "Test")
+)
+```
+
+```{r results='asis', echo=FALSE}
+# show the proportions of the train and test splits in a table
+stargazer(prop_table, type = "html", 
+          summary = FALSE, 
+          rownames = FALSE,
+          column.labels = c("Spam Class", "Proportion", "Dataset"))
+```
+
+Apparently, both sets have approximately the same distribution of spam versus no-spam mails as the complete dataframe has. Therefore, no further manipulations need to be done in order to ensure an equal target class distribution.
+
+### Prinicipal Component Analysis
+
+As a final exploratory step, I apply principal component analysis (PCA) to find out which variables cause the largest amount of variation within the data and how spam and non-spam mails are distributed among these principal components.
+
+```{r}
+# apply PCA, scaling does not need to be done since data is already scaled
+pr_out <- spam_df_scaled %>%
+  select(-spam) |> 
+  prcomp(scale=FALSE)
+
+# create a dataframe that stores for each PC the explained variance
+pca_plot_big <- data.frame(
+  var_scaled = pr_out$sdev ^ 2 / sum(pr_out$sdev ^ 2),
+  PC = c(1:length(pr_out$sdev)))
+                          
+# show how much variance each PC explains
+pca_plot_big %>%
+  ggplot(aes(x = PC, y = var_scaled)) + geom_bar(stat="identity") +
+  labs(x = "Principal Components", y = "Explained Variance",
+       title = "Explained Variance by Each Principal Component") + theme_minimal() +
+  theme(plot.title = element_text(face="bold", hjust = 0.5))
+
+```
+
+The first principal component captures approximately $10\%$ of the overall variance in the data. Following this, there is a sharp drop to the second principal component, which still captures around $6\%$ of the variance. The remaining components exhibit a flat distribution.
+
+Focusing on the first two principal components I will now examine of which variables these components consist of the most.
+
+```{r}
+# find of which variables the first two components mainly were formed
+
+# define a function to get the loadings of each principal component
+top_k_loadings <- function(pr_obj, PCnum, k) {
+  loadings = data.frame(pr_obj$rotation) # get loadings as a df
+  loadings$Variable = rownames(loadings) # assign variables as column
+  # get the loadings for the top PC and print
+  topPC = loadings[order(abs(loadings[[PCnum]]),
+                         decreasing = TRUE), ][1:k, ]
+  print(topPC[PCnum])
+}
+
+# show the loadings for PC 1 and 2
+top_k_loadings(pr_out, 1, 3)
+top_k_loadings(pr_out, 2, 3)
+
+```
+
+The showed loadings are absolute values. Thus, the specific direction with which the PCs have been loaded cannot be interpreted. Nonetheless, one can see that the first principal component primarily consists of the variables which measure the frequency of the words "857", "415" and "direct". The second PC captures the variance of the variables measuring the frequency of the words "your" and "000" as well as the longest total sequence of capital letters.
+
+Now, I will illustrate how spam and non-spam mails are distributed among these first two principal components.
+
+```{r}
+# get the first two PCs
+df_pr <- data.frame(pr_out$x[, 1:2])
+
+# get all values of the spam variable and combine both to a df
+spam_values <- spam_df$spam
+df_pr <- cbind(df_pr, spam_values)
+
+# plot first two principal components colored by spam class
+df_pr %>%
+  ggplot(aes(x = PC1, y = PC2, color = as.factor(spam_values))) + geom_point(alpha=0.3) +
+  labs(title = "Distribution of Spam and No-Spam Observations") +
+    scale_color_manual(
+    name = "Spam Status",
+    values = c("steelblue", "orange"),
+    labels = c("No Spam", "Spam") # Custom legend labels
+  ) +
+  theme_minimal() + theme(plot.title = element_text(face = "bold", hjust = 0.5))
+```
+
+The scatterplot highlights that the first two principal components already separate spam from non-spam mails to some extent. Spam mails tend to have higher PC2 values while non-spam mails have a much wider distribution among the range of the first PC. Nonetheless, at the center of both components there is still much overlap between the two classes.
+
+## Task 1: Deep Feedforward Neural Network
+
+### Definition of Evaluation Metrics
+
+Before building the deep neural network I define three helper functions for calculating evaluation metrics. These metrics are precision, recall and the F-1 score. All functions require the confusion matrix as input. In the analysis I mostly concentrate on the F1-score for evaluating the effectiveness of the classification model. The reason for this is that I regard both false positives (no spam mails landing in the spam-folder) and false negatives (spam mails landing in the inbox) as equally undesirable. Precision or recall would be the choice if one wanted to reduce either of the two. By choosing the F1-score I try to build a model that both minimizes false negatives as well as false positives.
+
+```{r}
+# create functions to calculate precision, recall and the f1-score based on a confusion matrix
+# all these functions rely on confusion matrices with true values as rows and predictions as columns
+
+calc_precision <- function(confusion_matrix) {
+  TP = confusion_matrix[2,2]
+  FP = confusion_matrix[1,2]
+  precision = TP/(TP+FP)
+  return(precision)
+}
+
+calc_recall <- function(confusion_matrix) {
+  TP = confusion_matrix[2,2]
+  FN = confusion_matrix[2,1]
+  recall = TP/(TP+FN)
+  return(recall)
+}
+
+calc_f1 <- function(precision, recall) {
+  f1 = (2*precision*recall)/(precision+recall)
+  return(f1)
+}
+```
+
+### Building the General Model
+
+As a first step, I create a basic neural network for binary classification which can be adapted by setting several hyperparameters. These hyperparameters are organized in a separate dataframe. Because the search space when including all possible combinations of hyperparameters I limit the total number of hyperparameter combinations to $15$. The chosen combinations mirror different levels of complexity. To be precise, I constructed three different sets of hidden layer sizes. For each of these I try out $5$ different further hyperparameter combinations that increase in complexity. With this approach I intend to systematically find the best performing hyperparameter combination.
+
+The hyperparameters to optimize are the sizes of each hidden layer (i.e. the number of neurons), the number of epochs, the regularization parameter, the learning rate and the exact dropout that gets applied after the last ReLU activation.
+
+The basic structure of the neural network remains untouched. For all hyperparameter combinations it is a network with three hidden layers, a ReLU activation function for the hidden layers and the sigmoid activation function at the output layer. The sigmoid is strictly needed since the output needs to be converted into probabilities between $0$ and $1$.
+
+```{r}
+
+# separate the features and the spam variable from each other
+X_train <- as.matrix(df_train[,-58])
+y_train <- as.matrix(df_train[,58], ncol = 1)
+X_test <- as.matrix(df_test[,-58])
+y_test <- as.matrix(df_test[,58], ncol = 1)
+
+# create a set of 15 hyperparameter combinations
+manual_hyperparams <- data.frame(
+  hidden_layer_1 = c(8, 8, 8, 8, 8,
+                     16, 16, 16, 16, 16,
+                     32, 32, 32, 32, 32),
+  hidden_layer_2 = c(16, 16, 16, 16, 16,
+                     32, 32, 32, 32, 32,
+                     64, 64, 64, 64, 64),
+  hidden_layer_3 = c(8, 8, 8, 8, 8,
+                     16, 16, 16, 16, 16,
+                     32, 32, 32, 32, 32),
+  epochs = c(30, 40, 50, 60, 70,
+             30, 40, 50, 60, 70,
+             30, 40, 50, 60, 70),
+  l2_reg = c(0.0005, 0.001, 0.0015, 0.002, 0.0025,
+             0.0005, 0.001, 0.0015, 0.002, 0.0025,
+             0.0005, 0.001, 0.0015, 0.002, 0.0025),
+  learning_rate = c(0.01, 0.009, 0.008, 0.007, 0.006,
+                    0.01, 0.009, 0.008, 0.007, 0.006,
+                    0.01, 0.009, 0.008, 0.007, 0.006),
+  dropout = c(0.1, 0.2, 0.3, 0.4, 0.5,
+              0.1, 0.2, 0.3, 0.4, 0.5,
+              0.1, 0.2, 0.3, 0.4, 0.5),
+  threshold = c(rep(0.5, 15)) # keep a threshold of 0.5
+)
+
+# define the basic structure of the neural network with three hidden layers
+modnn_base <- nn_module(
+  initialize = function(input_size, hl1, hl2, hl3, dropout_rate) {
+    self$hidden1 = nn_linear(input_size, hl1)   
+    self$activation1 = nn_relu() 
+    self$hidden2 = nn_linear(hl1, hl2) 
+    self$activation2 = nn_relu() 
+    self$hidden3 = nn_linear(hl2, hl3) 
+    self$activation3 = nn_relu()
+    self$dropout = nn_dropout(dropout_rate)
+    self$output = nn_linear(hl3, 1) 
+    self$sigmoid = nn_sigmoid()
+  },
+  
+  forward = function(x) {
+    x %>%
+      self$hidden1() %>%
+      self$activation1() %>%
+      self$hidden2() %>%
+      self$activation2() %>%
+      self$hidden3() %>%
+      self$activation3() %>%
+      self$dropout() %>%
+      self$output() %>%
+      self$sigmoid()
+  }
+)
+```
+
+### Cross-Validation
+
+As already outlined, I perform cross-validation (CV) to find the optimal combination of hyperparameters. To keep the computational effort in check I only perfom 5-fold CV. The evaluation metric to be optimized is the F1-score for the reasons I outlined above. The loss function which optimizes each model is binary cross-entropy.
+
+Note, that for calculating the F1-score I need to ensure that I got a valid confusion matrix. This is not the case if (typically simpler models after the first few epochs) only predicted a single class. For this case I need to convert the confusion matrix into a valid format.
+
+```{r}
+# initialize a vector to store the validation set performance for each combination
+nfolds <- 5 
+ncombinations <- nrow(manual_hyperparams)
+cv_results <- matrix(0, nfolds, ncombinations)
+n <- length(y_train)
+set.seed(123)
+permutation <- sample(1:n)
+
+# loop over all hyperparameter combinations
+for (j in 1:nfolds) {
+  
+    # define test and training indices for this fold
+    val_indices <- permutation[floor((j-1)*n/nfolds+1) : floor(j*n/nfolds)]
+    train_indices <- setdiff(1:n, val_indices)
+    
+    # extract validation and training data for this fold
+    X_train_fold <- X_train[train_indices, , drop = FALSE]
+    y_train_fold <- y_train[train_indices]
+    X_val_fold <- X_train[val_indices, , drop = FALSE]
+    y_val_fold <- y_train[val_indices]
+    
+    # ensure they are in the correct shape
+    X_train_fold <- as.matrix(X_train_fold)
+    y_train_fold <- as.matrix(y_train_fold, ncol = 1)
+    X_val_fold <- as.matrix(X_val_fold)
+    y_val_fold <- as.matrix(y_val_fold, ncol = 1)
+    
+    # convert these folds into tensor objects
+    X_train_fold <- torch_tensor(X_train_fold, dtype = torch_float())
+    y_train_fold <- torch_tensor(y_train_fold, dtype = torch_float()) 
+    X_val_fold <- torch_tensor(X_val_fold, dtype = torch_float())
+    y_val_fold <- torch_tensor(y_val_fold, dtype = torch_float())
+    
+    # loop over all possible combinations of hyperparameters
+    for (i in 1:ncombinations) {
+      
+      # get all hyperparameters for the current round
+      hl1 <- manual_hyperparams[i, "hidden_layer_1"]
+      hl2 <- manual_hyperparams[i, "hidden_layer_2"]
+      hl3 <- manual_hyperparams[i, "hidden_layer_3"]
+      epochs <- manual_hyperparams[i, "epochs"]
+      l2_reg <- manual_hyperparams[i, "l2_reg"]
+      lr <- manual_hyperparams[i, "learning_rate"]
+      dropout_rate <- manual_hyperparams[i, "dropout"]
+      thresh <- manual_hyperparams[i, "threshold"]
+      
+      # set the input dimensions
+      input_dims <- ncol(X_train_fold)
+      
+      # initialize the model with the current parameters
+      modnn <- modnn_base %>%
+        setup(
+          loss = nnf_binary_cross_entropy,
+          optimizer = function(params) optim_adam(params, lr = lr, weight_decay = l2_reg)
+          ) %>% 
+        set_hparams(input_size = input_dims, hl1 = hl1, hl2 = hl2, hl3 = hl3,
+                    dropout_rate = dropout_rate)
+      
+      # fit the model
+      fitted <- modnn %>% 
+        fit(
+          data = list(X_train_fold, y_train_fold),
+          epochs = epochs, verbose = FALSE
+          )
+      
+      # apply the model to the validation fold with respective threshold
+      predictions_probs <- predict(fitted, X_val_fold)
+      predictions_classes <- as.numeric((predictions_probs > thresh) %>% as_array())
+      
+      # get a confusion matrix and calculate precision, recall and f1 score
+      conf_matrix <- table(as.array(y_val_fold), predictions_classes)
+      
+      # check if both classes (0 and 1) are present in the confusion matrix
+      # if not convert the confusion matrix to have a valid format
+      if (ncol(conf_matrix) == 1) {
+        if (colnames(conf_matrix) == "1") {
+          conf_matrix <- cbind(rep(0, nrow(conf_matrix)), conf_matrix)
+          colnames(conf_matrix) <- c("0", "1")
+          } else{
+            conf_matrix <- cbind(conf_matrix, rep(0, nrow(conf_matrix)))
+            colnames(conf_matrix) <- c("0", "1")
+          }
+      }
+      
+      # calculate precision, recall and f1-score
+      precision <- calc_precision(conf_matrix)
+      recall <- calc_recall(conf_matrix)
+      f1 <- calc_f1(precision, recall)
+      
+      # store the f1-score in the results matrix
+      cv_results[j, i] = f1
+    }
+}
+```
+
+The model performance on each validation fold has been stored in a matrix. Now I take the mean across folds for each hyperparameter setting to find the combination that produced the maximum F1-score. This combination gets printed below.
+
+```{r}
+# get the mean f1 score across folds
+mean_cv_results <- colMeans(cv_results)
+
+# get the best performing combination
+idx_best <- which.max(mean_cv_results)
+
+# extract the best hyperparameter combinations
+hl1_opt <- manual_hyperparams$hidden_layer_1[idx_best]
+hl2_opt <- manual_hyperparams$hidden_layer_2[idx_best]
+hl3_opt <- manual_hyperparams$hidden_layer_3[idx_best]
+epochs_opt <- manual_hyperparams$epochs[idx_best]
+l2_reg_opt <- manual_hyperparams$l2_reg[idx_best]
+lr_opt <- manual_hyperparams$learning_rate[idx_best]
+dropout_opt <- manual_hyperparams$dropout[idx_best]
+threshold_opt <- manual_hyperparams$threshold[idx_best]
+
+
+# print the chosen optimal hyperparameters
+cat(paste0("Best Hyperparameters:\n",
+           "----------------------------------\n",
+           "Size hidden layer 1: ", hl1_opt, "\n",
+           "Size hidden layer 2: ", hl2_opt, "\n",
+           "Size hidden layer 3: ", hl3_opt, "\n",
+           "Number of epochs: ", epochs_opt, "\n",
+           "L2-regularization: ", round(l2_reg_opt, 4), "\n",
+           "Learning rate: ", round(lr_opt, 4), "\n",
+           "Dropout: ", round(dropout_opt, 4), "\n",
+           "Threshold: ", threshold_opt, "\n"))
+```
+
+These are the optimal hyperparameters found through cross-validation. I stored them explicitly as the optimal hyperparameters and will use them throughout the rest of the analysis.
+
+### Plot Loss, Accuracy and F1-Score for Training and Validation Set
+
+To manually verify that the validation loss did not increase during training, I plot the development of loss, accuracy, and F1-score across the training epochs for both the training and validation folds. To do this, I select the fold that produced the median F1-score from the best hyperparameter combination, as this should be the most representative fold for that combination. I then train the model on this fold and evaluate it on the corresponding validation fold after each epoch.
+
+```{r}
+# plot loss and metric curves for the median fold of CV
+
+# get all scores for the best performing hyperparameter combination during CV
+scores_best_performing <- cv_results[, idx_best]
+
+# get the median score among these
+median_f1 <- median(scores_best_performing, na.rm = TRUE)
+
+# find to which fold this median score belongs
+median_index <- which.min(abs(scores_best_performing - median_f1))
+
+# recreate the training validation split
+val_indices <- permutation[floor((median_index-1)*n/nfolds+1) : floor(median_index*n/nfolds)]
+train_indices <- setdiff(1:n, val_indices)
+    
+# extract validation and training data for this fold
+X_train_fold <- as.matrix(X_train[train_indices, , drop = FALSE])
+y_train_fold <- as.matrix(y_train[train_indices], ncol = 1)
+X_val_fold <- as.matrix(X_train[val_indices, , drop = FALSE])
+y_val_fold <- as.matrix(y_train[val_indices], ncol = 1)
+
+# convert these folds into tensor objects
+X_train_fold <- torch_tensor(X_train_fold, dtype = torch_float())
+y_train_fold <- torch_tensor(y_train_fold, dtype = torch_float()) 
+X_val_fold <- torch_tensor(X_val_fold, dtype = torch_float())
+y_val_fold <- torch_tensor(y_val_fold, dtype = torch_float())
+
+# instantiate the model with the optimal hyperparameters
+modnn <- modnn_base(input_size = ncol(X_train_fold), hl1 = hl1_opt, hl2 = hl2_opt, hl3 = hl3_opt,
+                    dropout_rate = dropout_opt)
+optimizer <- optim_adam(modnn$parameters, lr = lr_opt, weight_decay = l2_reg_opt)
+
+# initialize vectors for storing losses and metrics
+train_losses <- c()
+train_accuracy <- c()
+train_f1 <- c()
+val_losses <- c()
+val_accuracy <- c()
+val_f1 <- c()
+
+# set seed to ensure reproducability
+set.seed(123)
+
+# loop over epochs and calculate loss and metrics after each epoch
+for (epoch in 1:epochs_opt) {
+  
+  # forward pass for training
+  train_pred <- modnn(X_train_fold)
+  train_loss <- nnf_binary_cross_entropy(train_pred, y_train_fold)
+  
+  # backpropagation
+  modnn$zero_grad()
+  train_loss$backward()
+  optimizer$step()
+  
+  # calculate training accuracy and f1 score
+  predictions_classes_train <- as.numeric((train_pred > threshold_opt) %>% as_array())
+  conf_matrix_train <- table(as.array(y_train_fold), predictions_classes_train)
+  
+  # ensure the confusion matrix has two columns
+  if (ncol(conf_matrix_train) == 1) {
+    if (colnames(conf_matrix_train) == "1") {
+      conf_matrix_train <- cbind(rep(0, nrow(conf_matrix_train)), conf_matrix_train)
+      colnames(conf_matrix_train) <- c("0", "1")
+    } else{
+      conf_matrix_train <- cbind(conf_matrix_train, rep(0, nrow(conf_matrix_train)))
+      colnames(conf_matrix_train) <- c("0", "1")
+    }
+  }
+  
+  # calculate precision, recall, f1 and accuracy for training
+  precision_train <- calc_precision(conf_matrix_train)
+  recall_train <- calc_recall(conf_matrix_train)
+  f1_train <- calc_f1(precision_train, recall_train)
+  accuracy_train <- mean(as.array(y_train_fold) == predictions_classes_train)
+  
+  # store training loss, accuracy, and f1 score
+  train_losses <- c(train_losses, as.numeric(train_loss))
+  train_accuracy <- c(train_accuracy, accuracy_train)
+  train_f1 <- c(train_f1, f1_train)
+  
+  # forward pass for validation
+  val_pred <- modnn(X_val_fold)
+  val_loss <- nnf_binary_cross_entropy(val_pred, y_val_fold)
+  
+  # calculate validation accuracy and create confusion matrix
+  predictions_classes_val <- as.numeric((val_pred > threshold_opt) %>% as_array())
+  conf_matrix_val <- table(as.array(y_val_fold), predictions_classes_val)
+  
+  # ensure the confusion matrix has two columns for validation
+  if (ncol(conf_matrix_val) == 1) {
+    if (colnames(conf_matrix_val) == "1") {
+      conf_matrix_val <- cbind(rep(0, nrow(conf_matrix_val)), conf_matrix_val)
+      colnames(conf_matrix_val) <- c("0", "1")
+    } else{
+      conf_matrix_val <- cbind(conf_matrix_val, rep(0, nrow(conf_matrix_val)))
+      colnames(conf_matrix_val) <- c("0", "1")
+    }
+  }
+  
+  # calculate precision, recall, f1 and accuracy for validation
+  precision_val <- calc_precision(conf_matrix_val)
+  recall_val <- calc_recall(conf_matrix_val)
+  f1_val <- calc_f1(precision_val, recall_val)
+  accuracy_val <- mean(as.array(y_val_fold) == predictions_classes_val)
+  
+  # store validation loss, accuracy, and f1 score
+  val_losses <- c(val_losses, as.numeric(val_loss))
+  val_accuracy <- c(val_accuracy, accuracy_val)
+  val_f1 <- c(val_f1, f1_val)
+}
+```
+
+Now, the development of the loss, accuracy and F1-score over all epochs can get visualized as a lineplot.
+
+```{r, warning=FALSE}
+# plot the loss and evaluation metrics 
+
+# combine all relevant data into a df for plotting
+metrics_df <- data.frame(
+  epoch = rep(1:epochs_opt, 2),
+  loss = c(train_losses, val_losses),
+  accuracy = c(train_accuracy, val_accuracy),
+  f1 = c(train_f1, val_f1),
+  Set = rep(c('Train', 'Validation'), each = epochs_opt) 
+)
+
+# define plot objects for loss, accuracy, and f1-scores
+
+# loss plot
+loss_plot <- ggplot(metrics_df, aes(x = epoch)) +
+  geom_line(aes(y = loss, color = Set), linewidth = .5) + 
+  scale_color_manual(values = c("Train" = "steelblue", "Validation" = "orange")) +
+  labs(title = "Loss", x = "Epoch", y = "Loss") + ylim(0, 1) +
+  theme_minimal() + theme(legend.position = "bottom",
+                          plot.title = element_text(face="bold", hjust=0.5))
+
+# accuracy plot
+accuracy_plot <- ggplot(metrics_df, aes(x = epoch)) +
+  geom_line(aes(y = accuracy, color = Set), linewidth = .5) + 
+  scale_color_manual(values = c("Train" = "steelblue", "Validation" = "orange")) +
+  labs(title = "Accuracy", x = "Epoch", y = "Accuracy") + ylim(0, 1) +
+  theme_minimal() +
+  theme(legend.position = "bottom", 
+        plot.title = element_text(face="bold", hjust=0.5))
+
+# F1 plot
+f1_plot <- ggplot(metrics_df, aes(x = epoch)) +
+  geom_line(aes(y = f1, color = Set), linewidth = .5) + 
+  scale_color_manual(values = c("Train" = "steelblue", "Validation" = "orange")) +
+  labs(title = "F1 Score", x = "Epoch", y = "F1 Score") + ylim(0, 1) +
+  theme_minimal() + theme(legend.position = "bottom", 
+                          plot.title = element_text(face="bold", hjust=0.5))
+
+# arrange the plots and show them in one row
+grid.arrange(
+  loss_plot, accuracy_plot, f1_plot,
+  nrow = 1, ncol = 3
+)
+```
+
+The developments of the loss, accuracy and F-1 value illustrate that the training loss constantly keeps decreasing while the validation loss (after some fluctuation) rather flattens out in the end. Similar to this, both accuracy values and F-scores are slightly higher for the training split which is totally natural since the model was trained on this data.
+
+### Training on the Entire Data
+
+After having found and validated the optimal hyperparameter combination, I train the modal again on the entire dataset. This is done as in the training before, one fold has always been left out. After each epoch, I again store the loss, accuracy and F1-score.
+
+However, accuracy and F1-score can't be interpreted well here, since they have been calculated after applying the model to the training set and comparing with the actual target values from the training. Thus, they do not represent a performance metric on an unseen dataset.
+
+```{r}
+# train the network once again with exactly these hyperparameters on the whole training set
+
+# convert the training and test data to tensors
+X_train <- torch_tensor(X_train, dtype = torch_float())
+y_train <- torch_tensor(y_train, dtype = torch_float()) 
+X_test <- torch_tensor(X_test, dtype = torch_float())
+y_test <- torch_tensor(y_test, dtype = torch_float())
+
+# get the input dimensionality
+input_dims <- ncol(X_train)
+
+# instantiate a new model object with the optimal hyperparameters
+modnn <- modnn_base(input_size = input_dims, hl1 = hl1_opt, hl2 = hl2_opt, hl3 = hl3_opt,
+                   dropout_rate = dropout_opt)
+optimizer <- optim_adam(modnn$parameters, lr = lr_opt, weight_decay = l2_reg_opt)
+
+# initialize vectors for storing losses and metrics
+train_losses <- c()
+train_accuracy <- c()
+train_f1 <- c()
+
+# loop over epochs, train the model, backpropagate loss and caculate evaluation metrics
+for (epoch in 1:epochs_opt) {
+  
+  # forward pass
+  train_pred <- modnn(X_train)
+  train_loss <- nnf_binary_cross_entropy(train_pred, y_train)
+  
+  # backpropagation
+  modnn$zero_grad()
+  train_loss$backward()
+  optimizer$step()
+  
+  # predict on the
+  predictions_classes_train = as.numeric((train_pred > threshold_opt) %>% as_array())
+  conf_matrix_train = table(as.array(y_train), predictions_classes_train)
+  
+  # ensure the confusion matrix has two columns
+  if (ncol(conf_matrix_train) == 1) {
+    if (colnames(conf_matrix_train) == "1") {
+      conf_matrix_train <- cbind(rep(0, nrow(conf_matrix_train)), conf_matrix_train)
+      colnames(conf_matrix_train) <- c("0", "1")
+    } else{
+      conf_matrix_train <- cbind(conf_matrix_train, rep(0, nrow(conf_matrix_train)))
+      colnames(conf_matrix_train) <- c("0", "1")
+    }
+  }
+  
+  # calculate precision, recall, f1 and accuracy for training
+  precision_train = calc_precision(conf_matrix_train)
+  recall_train = calc_recall(conf_matrix_train)
+  f1_train = calc_f1(precision_train, recall_train)
+  accuracy_train = mean(as.array(y_train) == predictions_classes_train)
+  
+  # store training loss, accuracy, and f1 score
+  train_losses = c(train_losses, as.numeric(train_loss))
+  train_accuracy = c(train_accuracy, accuracy_train)
+  train_f1 = c(train_f1, f1_train)
+}
+```
+
+### Plot Loss, Accuracy and F1-Score on the Entire Training Set
+
+As described above, and simultaneous to the procedure for CV, I plot the curves of the evaluation metrics.
+
+```{r, warning=FALSE}
+# get the results in a df
+metrics_df <- data.frame(
+  epoch = rep(1:epochs_opt),
+  loss = c(train_losses),
+  accuracy = c(train_accuracy),
+  f1 = c(train_f1),
+  Set = rep(c('Train'), each = epochs_opt) 
+)
+
+# plot the training loss
+loss_plot_training <- ggplot(metrics_df, aes(x = epoch)) +
+  geom_line(aes(y = loss), linewidth = .5) + 
+  labs(title = "Loss", x = "Epoch", y = "Loss") + ylim(0, 1) +
+  theme_minimal() + theme(plot.title = element_text(face="bold", hjust=0.5))
+
+# Accuracy plot
+accuracy_plot_training <- ggplot(metrics_df, aes(x = epoch)) +
+  geom_line(aes(y = accuracy), linewidth = .5) + 
+  labs(title = "Accuracy", x = "Epoch", y = "Accuracy") + ylim(0, 1) +
+  theme_minimal() +
+  theme(plot.title = element_text(face="bold", hjust=0.5))
+
+# F1 plot without the legend
+f1_plot_training <- ggplot(metrics_df, aes(x = epoch)) +
+  geom_line(aes(y = f1), linewidth = .5) +
+  labs(title = "F1 Score", x = "Epoch", y = "F1 Score") + ylim(0, 1) +
+  theme_minimal() + theme(plot.title = element_text(face="bold", hjust=0.5))
+
+# arrange the plots and show them in one row
+grid.arrange(
+  loss_plot_training, accuracy_plot_training, f1_plot_training,
+  nrow = 1, ncol = 3
+)
+```
+
+The development of the curves mirrors exactly the results from before. The model keeps improving constantly, while the improvements are rather small for the latter epochs. However, these metrics are based on the training set alone. For this reason it has been essential to validate the model performance via a validation set.
+
+### Model Evaluation
+
+The model is now optimized and can be applied to the so far untouched test set. I report all evaluation metrics for both applying the model to the training data as well as applying it to the test data.
+
+```{r}
+# predict on the training set itself
+predictions_probs_train <- modnn(X_train)
+predictions_classes_train <- as.numeric((predictions_probs_train > threshold_opt) 
+                                       %>% as_array())
+
+# get confusion matrix and evaluation metrics for the training data
+conf_matrix_train <- table(as.array(y_train), predictions_classes_train)
+precision_train <- calc_precision(conf_matrix_train)
+recall_train <- calc_recall(conf_matrix_train)
+f1_train <- calc_f1(precision_train, recall_train)
+accuracy_train <- mean(as.array(y_train) == predictions_classes_train)
+
+# predict on the test set
+predictions_probs_test <- modnn(X_test)
+predictions_classes_test <- as.numeric((predictions_probs_test > threshold_opt) %>% as_array())
+
+# get confusion matrix and evaluation metrics for the test data
+conf_matrix_test <- table(as.array(y_test), predictions_classes_test)
+precision_test <- calc_precision(conf_matrix_test)
+recall_test <- calc_recall(conf_matrix_test)
+f1_test <- calc_f1(precision_test, recall_test)
+accuracy_test <- mean(as.array(y_test) == predictions_classes_test)
+
+# print the evaluation metrics
+cat(paste0("Performance on the training set:\n",
+           "----------------------------------\n",
+           "Precision: ", round(precision_train, 4), "\n",
+           "Recall: ", round(recall_train, 4), "\n",
+           "F1-score: ", round(f1_train, 4), "\n",
+           "Accuracy: ", round(accuracy_train, 4), "\n\n",
+           "Performance on the test set:\n",
+           "----------------------------------\n",
+           "Precision: ", round(precision_test, 4), "\n",
+           "Recall: ", round(recall_test, 4), "\n",
+           "F1-score: ", round(f1_test, 4), "\n",
+           "Accuracy: ", round(accuracy_test, 4)))
+```
+
+These are the final evaluation metrics of the deep neural network. The performance is slightly better on the training data than on the test data, which is due to the fact that it was trained on it.
+
+## Task 2: Comparison with Traditional SL Method
+
+As a competitor for the deep neural network I apply a random forest model.
+
+### Tune Random Forest
+
+Similar to the model building for the neural net, I perform hyperparamater tuning in order to get the best possible performance from the model. I evaluate the performance of each model on the out-of-bag error which comes close to applying leave-one-out cross-validation (LOOCV).
+
+```{r}
+# convert the target variable to a factor
+df_train$spam <- as.factor(df_train$spam)
+df_test$spam <- as.factor(df_test$spam)
+
+# define the hyperparameters to tune
+ntree_values <- c(25, 50, 75, 100, 150, 200, 250, 300)
+mtry_values <- c(10, 20, 30, 40, 50, 57)
+hyper_grid <- expand.grid(ntree = ntree_values, mtry = mtry_values)
+
+# initialize a vector to store OOB errors for each hyperparameter combination
+oob_errors <- numeric(nrow(hyper_grid))
+
+# set seed to ensure reproducability
+set.seed(123)
+
+# loop over all hyperparameter combinations
+for (grid_index in 1:nrow(hyper_grid)) {
+  # extract the hyperparameters for this iteration
+  ntree <- hyper_grid$ntree[grid_index]
+  mtry <- hyper_grid$mtry[grid_index]
+  
+  # train the random forest model with these hyperparameters
+  rf_model <- randomForest(spam ~ ., data = df_train, mtry = mtry, ntree = ntree)
+  
+  # store the OOB error for this model
+  oob_errors[grid_index] <- rf_model$err.rate[ntree, "OOB"]
+}
+
+# find the best hyperparameter combination
+best_combination_idx <- which.min(oob_errors)
+ntree_best <- hyper_grid$ntree[best_combination_idx]
+mtry_best <- hyper_grid$mtry[best_combination_idx]
+best_oob_error <- oob_errors[best_combination_idx]
+best_oob_accuracy <- 1 - best_oob_error
+
+# ürint the best hyperparameters and OOB error
+cat(paste0("Best Hyperparameters:\n",
+           "----------------------------------\n",
+           "ntree: ", ntree_best, "\n",
+           "mtry: ", mtry_best, "\n"))
+```
+
+### Model Evaluation
+
+With these chosen hyperparameters I train the model once again on the whole training data. Then I evaluate its performance with regard to all metrics on both the training and the test data. Furthermore, I also report the performance on the OOB-samples.
+
+```{r}
+# train a random forest model with these hyperparameters on the whole training set
+best_model_rf <- randomForest(spam ~ ., data = df_train,
+                             mtry = mtry_best, ntree = ntree_best, importance = TRUE)
+
+# check performance on the training data
+predictions_rf_train <- predict(best_model_rf, newdata = df_train)
+conf_matrix_train <- table(df_train$spam, predictions_rf_train)
+precision_train <- calc_precision(conf_matrix_train)
+recall_train <- calc_recall(conf_matrix_train)
+f1_train <- calc_f1(precision_train, recall_train)
+accuracy_rf_train <- mean(df_train$spam == predictions_rf_train)
+
+# check performance on the test data
+predictions_rf_test <- predict(best_model_rf, newdata = df_test)
+conf_matrix_test <- table(df_test$spam, predictions_rf_test)
+precision_test <- calc_precision(conf_matrix_test)
+recall_test <- calc_recall(conf_matrix_test)
+f1_test <- calc_f1(precision_test, recall_test)
+accuracy_rf_test <- mean(df_test$spam == predictions_rf_test)
+
+# print the evaluation metrics
+cat(paste0("Accuracy on the OOB-samples: ", round(best_oob_accuracy, 4), "\n\n",
+           "Performance on the training set:\n",
+           "----------------------------------\n",
+           "Precision: ", round(precision_train, 4), "\n",
+           "Recall: ", round(recall_train, 4), "\n",
+           "F1-score: ", round(f1_train, 4), "\n",
+           "Accuracy: ", round(accuracy_rf_train, 4), "\n\n",
+           "Performance on the test set:\n",
+           "----------------------------------\n",
+           "Precision: ", round(precision_test, 4), "\n",
+           "Recall: ", round(recall_test, 4), "\n",
+           "F1-score: ", round(f1_test, 4), "\n",
+           "Accuracy: ", round(accuracy_rf_test, 4)))
+```
+
+The random forest model performs exceptionally well on the test data (and obviously also on the training data). The exact comparison with the deep neural network can be found in the technical report.
+
+### Feature Importance
+
+As a final step, I investigate which features have been most important for correctly classifying spam mails. I do so by examining which variables lead to the largest decrease in accuracy if its values get permuted and which variables cause the largest decrease in entropy when building the trees.
+
+```{r}
+# get the importance scores for the random forest model
+importance_scores <- as.data.frame(importance(best_model_rf))
+
+# make the variables an own columnn in the df
+importance_scores$Variable <- rownames(importance_scores)
+
+# select top 10 variables by mda
+top_10_mda <- importance_scores %>%
+  arrange(desc(MeanDecreaseAccuracy)) %>%
+  slice(1:10)
+
+# order the variables correctly for plotting
+top_10_mda$Variable <- factor(
+  top_10_mda$Variable, 
+  levels = top_10_mda$Variable[order(top_10_mda$MeanDecreaseAccuracy, decreasing = FALSE)]
+)
+
+# create plot for mda
+mda <- ggplot(top_10_mda, aes(x = MeanDecreaseAccuracy, y = Variable)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  labs(x = "Mean Decrease Accuracy",
+       y = "Variable",
+       title = "Mean Decrease Accuracy") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5),
+                                  axis.text.x = element_text(angle = 45, hjust = 1))
+
+# select top 10 variables by mdg
+top_10_mdg <- importance_scores %>%
+  arrange(desc(MeanDecreaseGini)) %>%
+  slice(1:10)
+
+# order the variables correctly for plotting
+top_10_mdg$Variable <- factor(
+  top_10_mdg$Variable, 
+  levels = top_10_mdg$Variable[order(top_10_mdg$MeanDecreaseGini, decreasing = FALSE)]
+)
+
+# create plot for mdg
+mdg <- ggplot(top_10_mdg, aes(x = MeanDecreaseGini, y = Variable)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  labs(x = "Mean Decrease Gini",
+       y = "Variable",
+       title = "Mean Decrease Gini") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5),
+                                  axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+# show both plots side by side
+grid.arrange(mda, mdg, ncol = 2)
+```
+
+Both metrics suggest that the frequency of exclamation marks, dollar signs and the word "remove" are essential for detecting if a mail is a spam or a non-spam mail.

@@ -1,0 +1,75 @@
+---
+title: "Final Project - Spam Detection"
+author: "Maximilian Weiland"
+format:
+  pdf: 
+    fig-cap-location: bottom
+    number-sections: true
+    latex-engine: xelatex 
+  
+---
+
+# Introduction
+
+Automatically detecting spam mails is crucial for making people's lives easier by keeping their inboxes free of clutter. Modern mail services typically include a spam folder where unwanted messages are redirected. However, this filtering process is not always perfect. Spam mails occasionally slip into the inbox, while legitimate messages may end up mistakenly flagged as spam. Therefore, understanding how spam classification works, identifying potential pitfalls, and exploring ways to improve detection methods is essential. Spam detection can be effectively addressed using statistical learning algorithms, which can identify hidden patterns characteristic of spam. By leveraging these patterns, such algorithms can classify mails as either legitimate or spam, improving efficiency and reducing manual effort. In this report, I compare the performance of two models in their ability to automatically detect spam mails. For this purpose, I use the [Spambase Dataset](https://archive.ics.uci.edu/dataset/94/spambase) from the UCI Machine Learning Repository. This data source contains $4,601$ mails, each labeled as spam or non-spam, along with lexical features such as word and character frequency. Using this data, I developed two models with significantly different levels of complexity to learn the distinguishing characteristics of spam mails and apply this knowledge to classify unseen messages accurately.
+
+# Analysis 
+
+The dataset comprises $57$ variables quantifying various aspects of a mail's content, along with one target variable indicating whether the text is spam or not. The majority of these variables measure the frequency of specific words within each mail. Another set of variables captures the proportion of special characters appearing in the text. Based on this information, I visualize the most frequently occurring words and special characters in the dataset. The most frequent word is "you" followed by "your" and "hp" (most likely an abbreviation for "high priority"). The dataset contains a predefined selection of words rather than a comprehensive vocabulary. Otherwise, common words like "I" or "and" would likely rank among the most frequent. The exclamation mark, parentheses, and dollar sign are the most commonly used special signs.
+
+![Most frequent words and special characters](figures/words_chars.png){width=70%}
+
+The third set of variables focuses on the usage of capital letters. As shown in Table 1, the average length of an uninterrupted sequence of capital letters is about $5$ characters. The longest sequence spans roughly $10,000$ characters, while the highest number of capital letters in any single mail is $15,841$. These variables also exhibit large standard deviations, suggesting significant variability in capital letter usage.
+
+\input{tables/descriptive_statistics.tex}
+
+$60\%$ of all mails are flagged as normal and the remaining $40\%$ as being spam. This does not mirror an actual real-world distribution, but helps to identify what features are characteristic of spam. An illustration of this distribution can be found in the code file. Understanding variable relationships is crucial. The code file includes two correlation heatmaps that reveal how character-frequency variables relate and highlight the most correlated features. Surprisingly, special characters show no strong correlations,although one might expect that these special signs are frequently co-occurring. Moreover, the dataset has $10$ highly correlated features, mostly among the word-frequency variables that are thematically related.
+
+Before the analyses everal preprocessing steps are necessary to clean the data. First, I renamed variables with special characters, as R does not accept them for the analyses otherwise. While there are no missing values, the dataset contains several duplicates. I removed them to avoid redundant information which I do not regard as helpful for model performance. All variables in the dataset contain outlier values which I decided to keep for the analyses. For a spam mail it is quite usual to have word or character counts that are not comparable to the counts of a "normal" mail. Removing these observations, would mean to lose substantial characteristics of a typical spam mail. Because some variables are measured in different units, I standardized all of them to ensure that they are treated equally in the models. Finally, I created a training set containing $80\%$ of the data and a test set in which the remaining $20\%$ are.
+
+# Methods
+
+I developed two distinct models to classify spam mails. The first is a deep neural network which attempts to find an optimal function that minimizes a predefined error. This error is measured by a loss function called binary cross entropy. The model continuously adapts itself, but before training, I manually select several hyperparameters. To determine the optimal combination of these, I conducted cross-validation, a process that repeatedly evaluates the model’s performance on unseen data to ensure reliability. After having designed a general model, I constructed a systematic grid of potential hyperparameters, generating models of varying complexity. The best-performing set of parameters was selected based on its performance on unseen data. The chosen optimal setting leads to a rather simple model setup. All details on exact parameter choices can be found in the code file. A mail is classified as spam if it gets a probability of above $0.5$ assigned.
+
+![Development of evaluation metrics for training and validation set](figures/cv_loss_curves.png){width=70%}
+
+At this point, it is important to explain the exact metric I am trying to optimize. In my opinion, it is both undesirable to have a spam mail in the inbox and a normal, potentially important mail in the spam folder. These two scenarios are captured by the precision and recall metrics. Since I want to take both into account, I try to achieve the best possible F1-score which combines these two metrics. I also examine accuracy, which indicates how many observations were correctly classified in total and gives me an overall evaluation of model performance. To ensure the validation loss does not increase at the end of training, I closely examined the model's development at the split with the median F1-score for the best hyperparameter combination. Figure $2$ shows that, aside from minor fluctuations, the model keeps improving throughout the training. The metrics are about equally good on both data sets, with a slight advantage on the training set. Finally, I trained the model with the optimal set of hyperparameters on the entire training data to get the definitive deep neural network model. The loss curve and trajectory of accuracy and F1-score on the whole training set can be found in the code file.
+
+The competitor to this deep neural network is the more traditional random forest model. It constructs multiple decision trees, each acting as an independent classifier. Their predictions are then aggregated to produce the final classification Here, I also optimized all the parameters one can manually choose. However, unlike the neural network, the random forest has far fewer of these hyperparameters, limited to the number of trees and the number of variables considered per split at each tree.
+I tried out every possible combination of these parameters and evaluate the model performance again on data that parts of the model have not seen during the model building process (OOB-Error). After finding the optimal combination I trained a new model on the entire training dataset to obtain the final random forest model.
+
+# Results
+
+```{r, echo=FALSE, results="asis", warning=FALSE, message=FALSE}
+library(stargazer)
+
+results <- data.frame(
+  Metric = c("Precision", "Recall", "F1-Score", "Accuracy"),
+  
+  NN_Training = c(0.9179, 0.9193, 0.9186, 0.9353),
+  NN_Test = c(0.9145, 0.9091, 0.9118, 0.9287),
+  
+  RF_Training = c(0.9985, 0.9948, 0.9966, 0.9973),
+  RF_Test = c(0.9675, 0.9589, 0.9632, 0.9703)
+)
+
+colnames(results) <- c("Metric", "NN - Training", "NN - Test", "RF - Training", "RF - Test")
+
+# Generate LaTeX table with stargazer
+stargazer(results, type = "latex", summary = FALSE, rownames = FALSE, 
+          header = FALSE,
+          title = "Model Performance Metrics: Deep Neural Network vs. Random Forest",
+          digits = 4)
+
+```
+
+
+Both models perform well on all metrics. On the unseen test set, the deep neural network correctly classifies $92.87\%$ of all mails. When predicting that a mail is spam, it is correct in $91.45\%$ of cases. Of all spam mails, it correctly detected $90.91\%$. For the reasons already mentioned, the model performed even better on the training set. Thus, the deep neural network is quite successful when it comes to making precise spam classifications and simultaneously capturing almost all spam messages. The random forest model performs on an even higher level. On the test set, over $97\%$ of all mails were correctly classified as spam or non-spam. Compared to the neural network, it provides significantly more precise estimates. When classifying a text as spam, it is correct in $96.75\%$ of cases. Of all spam mails, it correctly identified $95.89\%$. On the training set the random forest model is almost without any errors.
+
+The F1 score, is higher for the random forest model than for the deep neural network. The differences are quite substantial. When comparing the two models, it should not be forgotten that the deep neural network is considerably more complex and computationally intensive than the more classic random forest model. Since it does not even deliver better results for this spam detection task, the random forest model seems to be the more sensible choice. Deep learning is probably much more advantageous for an even more complex task where a large number of parameters is actually required. Another advantage of a method like random forest over deep learning is that its results are much better to interpret. For example, it is easy to examine which variables were important in creating the model and performing the classification task. The same is not true for a deep neural network. Here, the model is more of a black box that has found a way to effectively solve the problem without actually telling the user how it achieved this.
+
+# Reflection
+
+This final project was a great learning experience for me. I learned that the more complex model does not always have to be the better choice. Studying the performance of different model families, especially traditional models, is definitely necessary to select a model that offers both good performance and computational efficiency. Also, I really appreciate being able to interpret how a model works internally and arrives at its classification. Investigating the importance of features is a big advantage of random forest.
+
+However, there were also difficulties that I had to overcome in the course of this project. Tuning the hyperparameters of the deep neural networks via cross-validation was not easy due to the large computational resources this process consumes. To solve this challenge I created a systematic grid of $15$ hyperparameter combinations that mirror models of increasing complexity. Besides, I only worked with $5$ folds to keep the total number of models to fit in check. Another option would have been to manually tune the model on just one validation set which would have allowed for more flexibility in trying out different hyperparameter combinations. A further challenge was the rather large number of predictor variables. I realized that paying sufficient attention to all of them and understanding what each variable actually measures can only be beneficial for the subsequent analysis. If I were to do the project again, I would most likely perform a bootstrap analysis to quantify the uncertainty of my estimates. Quantifying the uncertainty of the model estimates through the construction of confidence intervals would make a model comparison even more meaningful.
