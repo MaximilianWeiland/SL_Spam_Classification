@@ -15,5 +15,5 @@ Final report as a quarto and a rendered PDF file.
 ### tables
 Descriptive statistics table stored as a tex-file.
 
-### [spambase.data] (https://archive.ics.uci.edu/dataset/94/spambase)
-The data source used for model training.
+### spambase.data
+The [data source](https://archive.ics.uci.edu/dataset/94/spambase) used for model training.
